@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -15,6 +15,10 @@ jobs:
         run: |
           node --check Unreel/Resources/limits.js
           node --check Unreel/Resources/filter.js
+
+      # Xcode 26 (iOS 26 SDK) is what gives the app Liquid Glass.
+      - name: Show Xcode version
+        run: xcodebuild -version
 
       - name: Install XcodeGen
         run: brew install xcodegen

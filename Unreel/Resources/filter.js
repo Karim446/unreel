@@ -6,9 +6,15 @@
   try { window.webkit?.messageHandlers?.unreelDiag?.postMessage('filter.js injected and running'); } catch (_) {}
 
   const cfg = Object.assign(
-    { blockReelsTab: true, blockFeedReels: true, allowDMReels: true, hideExploreGrid: true, hideAds: true, hideOnline: true, hideTyping: true, followingFeed: true },
+    { blockReelsTab: true, blockFeedReels: true, allowDMReels: true, hideExploreGrid: true, hideAds: true, hideOnline: true, hideTyping: true, followingFeed: true, nativeChrome: false },
     window.__UNREEL__ || {}
   );
+  // The app draws the tab bar and the feed's top buttons natively (Liquid Glass).
+  // The page then only reports what they should show; see postChrome().
+  const NATIVE = cfg.nativeChrome === true;
+  if (NATIVE) document.documentElement.classList.add('unreel-native');
+  // The app also has a copy of Instagram's logo to draw in its header.
+  if (NATIVE && window.__UNREEL_NATIVE_LOGO__ === true) document.documentElement.classList.add('unreel-native-logo');
 
   // ---- Peek: read a chat without sending "Seen" ----------------------------------
   // Long-press a chat in the inbox to open it in Peek mode. While peeking, the
@@ -195,6 +201,8 @@
     spaNavigated = true;
     setHomeClass();
     reportRoute();
+    // The app's bars follow the page at once (e.g. the feed header goes away).
+    if (NATIVE) setTimeout(() => updateTabBar(), 0);
     const target = decide(path, from);
     if (target && target !== path) location.replace(target);
   }
@@ -992,7 +1000,12 @@
     if (!tab) return;
     e.preventDefault();
     e.stopPropagation();
-    const href = tab.getAttribute('href');
+    tapTab(tab.getAttribute('href'));
+  }
+
+  // A tab was tapped, in our web bar or in the app's native one.
+  function tapTab(href) {
+    if (typeof href !== 'string' || !href.startsWith('/')) return;
     if (isSelected(href, location.pathname)) {
       // Already here: scroll back to the top, like the app.
       const sc = (location.pathname === '/' && feedScroller) || document.scrollingElement || document.documentElement;
@@ -1019,18 +1032,79 @@
   let lastWanted = 0;
   let graceTimer = null;
   function updateTabBar(capture = false) {
+    drawTabBar(capture);
+    if (NATIVE) postChrome();
+  }
+
+  // ---- Native bars: what the app should show -----------------------------------
+  // One small message whenever something changes: which tabs exist and which one
+  // is selected, the unread count, the profile photo, and whether the bottom bar
+  // and the feed's top buttons should be on screen right now.
+  const tabKind = (href, html) =>
+    href === '/' ? 'home' : href.startsWith('/explore') ? 'search' : href.startsWith('/reels') ? 'reels'
+      : href.startsWith('/direct') ? 'messages' : /create|new/i.test(href) ? 'create' : /<img/i.test(html || '') ? 'profile' : '';
+  const imgSrc = (html) => { const m = /<img[^>]+src="([^"]+)"/i.exec(html || ''); return m ? m[1].replace(/&amp;/g, '&') : ''; };
+
+  // Something of ours or Instagram's is covering the page.
+  function coveredNow() {
+    const gate = document.getElementById('unreel-limits');
+    if (gate && !gate.classList.contains('out')) return true;
+    return !!document.querySelector('#unreel-comments, #unreel-sheet, #unreel-viewer') ||
+      document.documentElement.classList.contains('unreel-under-sheet');
+  }
+
+  let lastChrome = '';
+  function postChrome() {
+    try { sendChrome(); } catch (_) {}   // never let reporting break the page
+  }
+  function sendChrome() {
+    const html = document.documentElement;
+    const path = location.pathname;
+    const covered = coveredNow();
+    const typing = html.classList.contains('unreel-typing');
+    const items = (savedNav && savedNav.items) || [];
+    if (pendingHref && (Date.now() > pendingUntil || isSelected(pendingHref, path))) pendingHref = null;
+    const target = pendingHref;
+    const tabs = items.map((i) => ({
+      href: i.href,
+      kind: tabKind(i.href, i.off || i.on),
+      selected: target ? i.href === target : isSelected(i.href, path),
+    })).filter((t) => t.kind);
+    const profile = items.find((i) => tabKind(i.href, i.off || i.on) === 'profile');
+    let look = null;
+    try { look = path === '/' ? savedHeaderLook() : null; } catch (_) {}
+    const state = {
+      tabs,
+      showTabs: html.classList.contains('unreel-tabbar-on') && !typing && !covered && tabs.length > 0,
+      unread: unreadCount,
+      avatar: profile ? imgSrc(profile.on || profile.off) : '',
+      showHeader: path === '/' && !typing && !covered && !viewerVideoQuick(),
+      headerHeight: Math.round((look && look.height) || 0),
+    };
+    const json = JSON.stringify(state);
+    if (json === lastChrome) return;
+    lastChrome = json;
+    try { window.webkit?.messageHandlers?.chrome?.postMessage(json); } catch (_) {}
+  }
+  // Cheap check for the reel viewer (the full check measures the page).
+  const viewerVideoQuick = () => /^\/(reel|reels)\//.test(location.pathname);
+
+  function drawTabBar(capture = false) {
+    // Like the app: no tab bar over a sheet (a note, comments, share menu) or
+    // while the keyboard is up. Decided first: while typing, the site's own bar is
+    // hidden, so looking for it before clearing that would miss it right after
+    // the keyboard closes (and the bar wouldn't come back).
+    const active = document.activeElement;
+    const typing = (active && active.matches && active.matches('input, textarea, [contenteditable="true"]'))
+      || location.pathname.startsWith('/explore/search')   // search results page
+      || !!document.querySelector('input[placeholder^="Search" i]:focus, input[type="search"]:focus');
+    if (!typing) document.documentElement.classList.remove('unreel-typing');
+
     const nav = findSiteNav();
     if (nav && (capture || !savedNav)) captureSiteNav(nav);   // copying is done on the slower pass
 
     let want = !!(savedNav && savedNav.items && savedNav.items.length && (nav || onInbox()));
     let bar = document.getElementById('unreel-tabbar');
-
-    // Like the app: no tab bar over a sheet (a note, comments, share menu) or
-    // while the keyboard is up.
-    const active = document.activeElement;
-    const typing = (active && active.matches && active.matches('input, textarea, [contenteditable="true"]'))
-      || location.pathname.startsWith('/explore/search')   // search results page
-      || !!document.querySelector('input[placeholder^="Search" i]:focus, input[type="search"]:focus');
     const sheetOpen = [...document.querySelectorAll('[role="dialog"]')].some((d) => {
       const h = d.getBoundingClientRect().height;
       return h > 0 && h < window.innerHeight - 10;   // a sheet, not a full page
@@ -1064,6 +1138,12 @@
     if (!want) {
       if (bar) bar.remove();
       lastSig = '';
+      return;
+    }
+    if (NATIVE) {
+      // The app draws the bar; the page only keeps room for it where the site doesn't.
+      if (bar) bar.remove();
+      document.documentElement.style.setProperty('--unreel-tabbar-h', `${TAB_BAR_HEIGHT}px`);
       return;
     }
     if (!bar) {
@@ -1298,6 +1378,7 @@
       newPost.setAttribute('data-unreel-newpost', '');
       if (actions !== brand && actions !== newPost) actions.setAttribute('data-unreel-actions', '');
       saveHeaderLook(row, logo, plus, heart);
+      if (NATIVE) sendLogo(logo);
     } finally {
       html.classList.add('unreel-feed-header');
     }
@@ -2255,6 +2336,45 @@
     };
   }
 
+  // ---- Logo for the app's native header -------------------------------------------
+  // The app draws the feed's header itself. It can't use Instagram's logo as it is
+  // (a vector drawing in the page), so the page draws it into a picture once and
+  // hands that over. Black on transparent: the app tints it for light/dark mode.
+  let logoSent = false;
+  function sendLogo(logo) {
+    if (logoSent) return;
+    const svg = logo && (logo.tagName && logo.tagName.toLowerCase() === 'svg' ? logo : logo.querySelector && logo.querySelector('svg'));
+    if (!svg) return;
+    const r = svg.getBoundingClientRect();
+    if (r.width < 40 || r.height < 10) return;
+    logoSent = true;
+    try {
+      const copy = svg.cloneNode(true);
+      copy.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      copy.setAttribute('width', String(r.width));
+      copy.setAttribute('height', String(r.height));
+      copy.setAttribute('color', '#000');
+      copy.style.color = '#000';
+      copy.style.fill = '';
+      const xml = new XMLSerializer().serializeToString(copy);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const scale = 3;
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(r.width * scale);
+          canvas.height = Math.round(r.height * scale);
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const png = canvas.toDataURL('image/png');
+          window.webkit?.messageHandlers?.logo?.postMessage(JSON.stringify({ png, width: r.width, height: r.height }));
+        } catch (_) { logoSent = false; }
+      };
+      img.onerror = () => { logoSent = false; };
+      img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(xml);
+    } catch (_) { logoSent = false; }
+  }
+
   // ---- Following feed as Home ----------------------------------------------------
   // Instagram's own chronological feed (only accounts you follow). On the home
   // feed, Unreel picks "Following" from Instagram's own logo menu, so the site
@@ -2358,6 +2478,10 @@
     const bar = followingTopBar();
     if (!look || !bar) return;
     if (!bar.hasAttribute('data-unreel-ig-header')) bar.setAttribute('data-unreel-ig-header', '');
+    if (NATIVE) {   // the app's own header covers it
+      if (fake) fake.remove();
+      return;
+    }
     const r = bar.getBoundingClientRect();
     if (!fake) {
       fake = document.createElement('div');
@@ -2847,6 +2971,29 @@
       updateOnlineDots();
     },
 
+    // The app's native tab bar and header buttons.
+    tab(href) { tapTab(href); },
+    header(action) {
+      if (action === 'heart') {
+        const look = savedHeaderLook();
+        navigateTo((look && look.heartHref) || '/notifications/');
+      } else if (action === 'plus') {
+        if (onFollowingFeed()) {
+          // New post lives on the normal feed: go there once and open it.
+          try { sessionStorage.setItem('unreel-skip-following', '1'); } catch (_) {}
+          navigateTo('/');
+          setTimeout(() => window.__unreel && window.__unreel.newPost(), 700);
+        } else {
+          window.__unreel.newPost();
+        }
+      } else if (action === 'logo') {
+        const sc = feedScroller || document.scrollingElement || document.documentElement;
+        sc.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    // Lets the app ask for the current state again (e.g. after it comes back).
+    chrome() { lastChrome = ''; postChrome(); },
+
     newPost() {
       let tries = 0;
       const attempt = () => {
@@ -2906,6 +3053,11 @@
     // Following feed: Instagram's own top bar stays (no shifting) but is invisible
     // under Unreel's copy of the normal feed's bar.
     '[data-unreel-ig-header] { visibility: hidden !important; }',
+    // Native bars: the page's own + and heart stay in place (still working) but
+    // invisible under the app's glass buttons; the logo too once the app has a copy.
+    '.unreel-native.unreel-feed-header [data-unreel-newpost], .unreel-native.unreel-feed-header [data-unreel-actions] { visibility: hidden !important; }',
+    '.unreel-native.unreel-native-logo.unreel-feed-header [data-unreel-brand] { visibility: hidden !important; }',
+    '.unreel-native #unreel-tabbar, .unreel-native #unreel-fake-header { display: none !important; }',
     '#unreel-fake-header { position: fixed; left: 0; right: 0; z-index: 2147482000; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; box-sizing: border-box; }',
     '#unreel-fake-header .uh-logo { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%) scale(1.1); display: flex; align-items: center; gap: 6px; }',
     '#unreel-fake-header .uh-plus, #unreel-fake-header .uh-heart { display: flex; align-items: center; padding: 6px; margin: -6px; }',

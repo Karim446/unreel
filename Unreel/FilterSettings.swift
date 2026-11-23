@@ -97,6 +97,6 @@ final class FilterSettings: ObservableObject {
     }
 
     var jsConfig: String {
-        "window.__UNREEL__ = {blockReelsTab: \(blockReelsTab), blockFeedReels: \(blockFeedReels), allowDMReels: \(allowDMReels), hideExploreGrid: \(hideExploreGrid), hideAds: \(hideAds), hideOnline: \(hideOnline), hideTyping: \(hideTyping), followingFeed: \(followingFeed), limits: \(limitsConfig)};"
+        "window.__UNREEL__ = {blockReelsTab: \(blockReelsTab), blockFeedReels: \(blockFeedReels), allowDMReels: \(allowDMReels), hideExploreGrid: \(hideExploreGrid), hideAds: \(hideAds), hideOnline: \(hideOnline), hideTyping: \(hideTyping), followingFeed: \(followingFeed), nativeChrome: true, limits: \(limitsConfig)};"
     }
 }

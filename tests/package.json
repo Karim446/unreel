@@ -3,7 +3,8 @@
   "private": true,
   "description": "Tests for the scripts Unreel injects into instagram.com",
   "scripts": {
-    "test": "node filter.test.js && node limits.test.js",
+    "test": "node filter.test.js && node limits.test.js && node native.test.js",
+    "test:native": "node native.test.js",
     "test:filter": "node filter.test.js",
     "test:limits": "node limits.test.js"
   },

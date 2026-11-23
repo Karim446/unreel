@@ -1,0 +1,288 @@
+// Tests for filter.js in "native bars" mode (window.__UNREEL__.nativeChrome),
+// where the app draws the tab bar and the feed header with Liquid Glass and the
+// page only reports what they should show. Runs in Chromium via Playwright.
+//   node native.test.js
+const fs = require('fs');
+const path = require('path');
+const assert = require('assert');
+const { chromium, devices } = require('playwright');
+
+const RES = path.join(__dirname, '..', 'Unreel', 'Resources');
+const FILTER = fs.readFileSync(path.join(RES, 'filter.js'), 'utf8');
+
+// A small stand-in for Instagram's mobile site: a header row (logo, +, heart),
+// a feed, and the bottom navigation with Home, Search, Reels, Messages, profile.
+const ICON = (label) => `<svg aria-label="${label}" width="24" height="24" viewBox="0 0 24 24"><path d="M2 2h20v20H2z" fill="currentColor"/></svg>`;
+const PAGE = `<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head>
+<body style="margin:0;background:#fff;color:#000;font-family:sans-serif">
+<div id="hdr" style="position:fixed;top:0;left:0;right:0;height:44px;display:flex;align-items:center;padding:0 12px;background:#fff;z-index:5">
+  <div id="brand"><svg aria-label="Instagram" width="103" height="29" viewBox="0 0 103 29"><path d="M0 0h103v29H0z" fill="currentColor"/></svg></div>
+  <div style="flex:1"></div>
+  <div id="plus" style="width:40px">${ICON('New post')}</div>
+  <a id="heart" href="/notifications/" style="width:40px">${ICON('Notifications')}</a>
+</div>
+<main style="padding-top:44px;height:3000px"><article style="height:500px">post</article><input id="box" placeholder="Comment"></main>
+<nav id="sitenav" style="position:fixed;bottom:0;left:0;right:0;height:48px;display:flex;background:#fff">
+  <a href="/" style="flex:1">${ICON('Home')}</a>
+  <a href="/explore/" style="flex:1">${ICON('Search')}</a>
+  <a href="/reels/" style="flex:1">${ICON('Reels')}</a>
+  <a href="/direct/inbox/" style="flex:1">${ICON('Messages')}</a>
+  <a href="/karim/" style="flex:1"><img alt="profile" src="https://scontent.cdninstagram.com/v/pic.jpg?a=1&amp;b=2" width="24" height="24"></a>
+</nav>
+<script>
+  // Instagram's router: in-page links change the address without reloading.
+  document.addEventListener('click', (e) => {
+    const a = e.target.closest && e.target.closest('a[href]');
+    if (!a || !a.getAttribute('href').startsWith('/')) return;
+    e.preventDefault();
+    history.pushState({}, '', a.getAttribute('href'));
+    dispatchEvent(new PopStateEvent('popstate'));
+  });
+</script>
+</body></html>`;
+
+let browser;
+const results = [];
+function test(name, fn) { results.push({ name, fn }); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function open(opts = {}) {
+  const { url = 'https://www.instagram.com/', config = {}, nativeLogo = false } = opts;
+  const context = await browser.newContext({ ...devices['iPhone 13'] });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  await page.route('**/*', (route) => route.request().resourceType() === 'document'
+    ? route.fulfill({ contentType: 'text/html', body: PAGE })
+    : route.fulfill({ status: 204, body: '' }));
+  const cfg = { blockReelsTab: true, blockFeedReels: true, allowDMReels: true, hideExploreGrid: true, hideAds: true, hideOnline: true, hideTyping: true, followingFeed: false, nativeChrome: true, ...config };
+  await page.addInitScript(`
+    window.__msgs = [];
+    const handler = (name) => ({ postMessage: (body) => window.__msgs.push([name, body]) });
+    window.webkit = { messageHandlers: new Proxy({}, { get: (_, name) => handler(name) }) };
+    window.__UNREEL__ = ${JSON.stringify(cfg)};
+    ${nativeLogo ? 'window.__UNREEL_NATIVE_LOGO__ = true;' : ''}
+  `);
+  await page.addInitScript(`(() => { const run = () => { ${FILTER}\n }; if (document.documentElement) run(); else { const o = new MutationObserver(() => { if (document.documentElement) { o.disconnect(); run(); } }); o.observe(document, { childList: true }); } })();`);
+  await page.goto(url);
+  const t = {
+    page, errors,
+    // The latest state the page reported to the app.
+    chrome: async () => {
+      const all = await page.evaluate(() => window.__msgs.filter((m) => m[0] === 'chrome').map((m) => m[1]));
+      return all.length ? JSON.parse(all[all.length - 1]) : null;
+    },
+    msgs: (name) => page.evaluate((n) => window.__msgs.filter((m) => m[0] === n).map((m) => m[1]), name),
+    // Wait for the slow pass to copy the site's tabs (it waits ~1 s after a page change).
+    settle: async () => { await sleep(1500); await page.evaluate(() => window.dispatchEvent(new Event('resize'))); await sleep(400); },
+    visibility: (sel) => page.evaluate((s) => { const el = document.querySelector(s); return el ? getComputedStyle(el).visibility : null; }, sel),
+    close: () => context.close(),
+  };
+  return t;
+}
+
+// Waits until the reported state matches, so tests don't depend on exact timing.
+async function until(t, check, ms = 4000) {
+  const end = Date.now() + ms;
+  let last;
+  while (Date.now() < end) {
+    last = await t.chrome();
+    if (last && check(last)) return last;
+    await sleep(100);
+  }
+  throw new Error('state never matched; last: ' + JSON.stringify(last));
+}
+
+test('no web tab bar is drawn; the page reports tabs to the app instead', async () => {
+  const t = await open();
+  await t.settle();
+  const st = await until(t, (s) => s.showTabs && s.tabs.length > 0);
+  assert.equal(await t.page.evaluate(() => !!document.getElementById('unreel-tabbar')), false);
+  assert.deepEqual(st.tabs.map((x) => x.kind), ['home', 'search', 'messages', 'profile'], 'Reels is left out while blocked');
+  assert.deepEqual(st.tabs.filter((x) => x.selected).map((x) => x.kind), ['home']);
+  assert.equal(st.avatar, 'https://scontent.cdninstagram.com/v/pic.jpg?a=1&b=2');
+  assert.equal(st.showHeader, true);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
+
+test('the Reels tab is reported when it isn’t blocked', async () => {
+  const t = await open({ config: { blockReelsTab: false } });
+  await t.settle();
+  const st = await until(t, (s) => s.tabs.length > 0);
+  assert.deepEqual(st.tabs.map((x) => x.kind), ['home', 'search', 'reels', 'messages', 'profile']);
+  await t.close();
+});
+
+test('the site’s own bar is hidden but stays in the page', async () => {
+  const t = await open();
+  await t.settle();
+  await until(t, (s) => s.showTabs);
+  const op = await t.page.evaluate(() => getComputedStyle(document.getElementById('sitenav')).opacity);
+  assert.equal(op, '0');
+  await t.close();
+});
+
+test('tapping a native tab navigates and marks it selected straight away', async () => {
+  const t = await open();
+  await t.settle();
+  await until(t, (s) => s.showTabs);
+  await t.page.evaluate(() => window.__unreel.tab('/explore/'));
+  const st = await until(t, (s) => s.tabs.some((x) => x.kind === 'search' && x.selected));
+  assert.equal(st.tabs.filter((x) => x.selected).length, 1, 'only one tab selected');
+  await sleep(300);
+  assert.equal(await t.page.evaluate(() => location.pathname), '/explore/');
+  const st2 = await until(t, (s) => s.showHeader === false);
+  assert.equal(st2.showHeader, false, 'header only on the feed');
+  await t.close();
+});
+
+test('tapping the tab you’re on scrolls to the top instead of navigating', async () => {
+  const t = await open();
+  await t.settle();
+  await t.page.evaluate(() => window.scrollTo(0, 800));
+  await sleep(200);
+  await t.page.evaluate(() => window.__unreel.tab('/'));
+  await sleep(900);
+  assert.equal(await t.page.evaluate(() => Math.round(window.scrollY)), 0);
+  assert.equal(await t.page.evaluate(() => location.pathname), '/');
+  await t.close();
+});
+
+test('bad tab requests are ignored', async () => {
+  const t = await open();
+  await t.settle();
+  await t.page.evaluate(() => { window.__unreel.tab('https://evil.example/'); window.__unreel.tab(null); window.__unreel.tab(5); });
+  await sleep(300);
+  assert.equal(await t.page.evaluate(() => location.href), 'https://www.instagram.com/');
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
+
+test('typing hides both bars, and they come back after', async () => {
+  const t = await open();
+  await t.settle();
+  await until(t, (s) => s.showTabs && s.showHeader);
+  await t.page.focus('#box');
+  await until(t, (s) => !s.showTabs && !s.showHeader);
+  await t.page.evaluate(() => document.activeElement.blur());
+  await until(t, (s) => s.showTabs && s.showHeader);
+  await t.close();
+});
+
+test('the page’s own + and heart are invisible but still there; the logo stays until the app has a copy', async () => {
+  const t = await open();
+  await t.settle();
+  await until(t, (s) => s.showHeader);
+  assert.equal(await t.visibility('[data-unreel-newpost]'), 'hidden');
+  assert.equal(await t.visibility('[data-unreel-actions]'), 'hidden');
+  assert.equal(await t.visibility('[data-unreel-brand]'), 'visible');
+  await t.close();
+  const t2 = await open({ nativeLogo: true });
+  await t2.settle();
+  assert.equal(await t2.visibility('[data-unreel-brand]'), 'hidden');
+  await t2.close();
+});
+
+test('the logo is sent to the app once, as a PNG at 3x', async () => {
+  const t = await open();
+  await t.settle();
+  await sleep(500);
+  const sent = await t.msgs('logo');
+  assert.equal(sent.length, 1);
+  const logo = JSON.parse(sent[0]);
+  assert.match(logo.png, /^data:image\/png;base64,/);
+  assert.equal(Math.round(logo.width), 103);
+  const size = await t.page.evaluate((src) => new Promise((ok) => { const i = new Image(); i.onload = () => ok([i.width, i.height]); i.src = src; }), logo.png);
+  assert.deepEqual(size, [309, 87]);
+  // and it isn't blank: some pixels are drawn
+  const drawn = await t.page.evaluate((src) => new Promise((ok) => { const i = new Image(); i.onload = () => { const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const x = c.getContext('2d'); x.drawImage(i, 0, 0); const d = x.getImageData(0, 0, c.width, c.height).data; let n = 0; for (let k = 3; k < d.length; k += 4) if (d[k] > 0) n++; ok(n); }; i.src = src; }), logo.png);
+  assert.ok(drawn > 1000, 'pixels drawn: ' + drawn);
+  await t.close();
+});
+
+test('header buttons: heart opens notifications, logo scrolls to the top', async () => {
+  const t = await open();
+  await t.settle();
+  await t.page.evaluate(() => window.scrollTo(0, 600));
+  await sleep(100);
+  await t.page.evaluate(() => window.__unreel.header('logo'));
+  await sleep(900);
+  assert.equal(await t.page.evaluate(() => Math.round(window.scrollY)), 0);
+  await t.page.evaluate(() => window.__unreel.header('heart'));
+  await sleep(300);
+  assert.equal(await t.page.evaluate(() => location.pathname), '/notifications/');
+  await t.close();
+});
+
+test('header + presses the page’s own New post button', async () => {
+  const t = await open();
+  await t.settle();
+  const clicked = await t.page.evaluate(() => new Promise((ok) => {
+    document.querySelector('svg[aria-label="New post"]').addEventListener('click', () => ok(true), { once: true });
+    window.__unreel.header('plus');
+    setTimeout(() => ok(false), 1500);
+  }));
+  assert.equal(clicked, true);
+  await t.close();
+});
+
+test('a sheet or the limits screen hides both bars', async () => {
+  const t = await open();
+  await t.settle();
+  await until(t, (s) => s.showTabs && s.showHeader);
+  await t.page.evaluate(() => { const d = document.createElement('div'); d.id = 'unreel-sheet'; document.body.appendChild(d); });
+  await until(t, (s) => !s.showTabs && !s.showHeader);
+  await t.page.evaluate(() => document.getElementById('unreel-sheet').remove());
+  await until(t, (s) => s.showTabs && s.showHeader);
+  await t.page.evaluate(() => { const d = document.createElement('div'); d.id = 'unreel-limits'; document.documentElement.appendChild(d); });
+  await until(t, (s) => !s.showTabs && !s.showHeader);
+  await t.page.evaluate(() => document.getElementById('unreel-limits').classList.add('out'));
+  await t.page.evaluate(() => window.__unreel.chrome());
+  await until(t, (s) => s.showTabs && s.showHeader);
+  await t.close();
+});
+
+test('in the inbox the bar shows with Messages selected; in a chat it hides', async () => {
+  const t = await open();
+  await t.settle();
+  await until(t, (s) => s.showTabs);
+  await t.page.evaluate(() => window.__unreel.tab('/direct/inbox/'));
+  await until(t, (s) => s.tabs.some((x) => x.kind === 'messages' && x.selected) && s.showTabs);
+  await t.page.evaluate(() => { history.pushState({}, '', '/direct/t/123/'); document.getElementById('sitenav').remove(); window.dispatchEvent(new PopStateEvent('popstate')); });
+  await until(t, (s) => !s.showTabs, 5000);
+  await t.close();
+});
+
+test('the same state is not sent twice in a row', async () => {
+  const t = await open();
+  await t.settle();
+  await sleep(800);
+  const sent = await t.msgs('chrome');
+  for (let i = 1; i < sent.length; i++) assert.notEqual(sent[i], sent[i - 1], 'duplicate at ' + i);
+  await t.close();
+});
+
+test('native mode off: the web tab bar is drawn as before and nothing is sent', async () => {
+  const t = await open({ config: { nativeChrome: false } });
+  await t.settle();
+  await sleep(500);
+  assert.equal(await t.page.evaluate(() => !!document.getElementById('unreel-tabbar')), true);
+  assert.deepEqual(await t.msgs('chrome'), []);
+  assert.deepEqual(await t.msgs('logo'), []);
+  await t.close();
+});
+
+(async () => {
+  browser = await chromium.launch();
+  let failed = 0;
+  const only = process.argv[2];
+  for (const { name, fn } of results) {
+    if (only && !name.includes(only)) continue;
+    try { await fn(); console.log('  ok   ' + name); }
+    catch (e) { failed++; console.log('  FAIL ' + name + '\n       ' + String(e && e.message || e).split('\n').join('\n       ')); }
+  }
+  await browser.close();
+  console.log(failed ? `\n${failed} failed` : '\nall passed');
+  process.exit(failed ? 1 : 0);
+})();

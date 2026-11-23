@@ -16,6 +16,13 @@ struct ContentView: View {
             InstagramWebView(webView: store.webView)
                 .opacity(store.hasLoaded ? 1 : 0)
             .animation(.easeOut(duration: 0.25), value: store.hasLoaded)
+
+            // Liquid Glass tab bar and feed header, floating over the page.
+            GlassChrome(chrome: store.chrome,
+                        pageColor: Color(uiColor: store.pageColor),
+                        onTab: { store.tapTab($0) },
+                        onHeader: { store.headerAction($0) })
+                .opacity(store.hasLoaded ? 1 : 0)
         }
         // The whole screen ignores the keyboard; WebContainerView makes room for it
         // itself in one instant step. (Ignoring it on the web view alone still let

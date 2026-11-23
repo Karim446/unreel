@@ -20,6 +20,8 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     @Published var pageColor: UIColor
     /// Current Instagram path, reported by filter.js.
     @Published var path = "/"
+    /// What the native glass tab bar and header show (reported by filter.js).
+    let chrome = ChromeModel()
 
     var inChat: Bool { path.hasPrefix("/direct/t/") }
 
@@ -57,6 +59,8 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView.configuration.userContentController.add(self, name: "copyText")
         webView.configuration.userContentController.add(self, name: "saveMedia")
         webView.configuration.userContentController.add(self, name: "limits")
+        webView.configuration.userContentController.add(self, name: "chrome")
+        webView.configuration.userContentController.add(self, name: "logo")
         webView.hideKeyboardAccessoryBar()
         webView.customUserAgent = Self.safariUA
         // WebKit's built-in back swipe shows a snapshot of the previous page, and for
@@ -109,7 +113,9 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
 
         let ucc = webView.configuration.userContentController
         ucc.removeAllUserScripts()
-        let sources = [config + "\n" + bg + "\n" + UsageSummary.script(), limitsSource, filterSource]
+        // Tells filter.js the app already has Instagram's logo for its native header.
+        let logo = ChromeModel.hasLogo ? "window.__UNREEL_NATIVE_LOGO__ = true;" : ""
+        let sources = [config + "\n" + bg + "\n" + logo + "\n" + UsageSummary.script(), limitsSource, filterSource]
         for source in sources {
             ucc.addUserScript(WKUserScript(source: source,
                                            injectionTime: .atDocumentStart,
@@ -141,6 +147,25 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         let skip = ["/reel", "/reels", "/accounts/", "/challenge", "/stories/"]
         guard !skip.contains(where: { path.hasPrefix($0) }) else { return }
         UserDefaults.standard.set(url, forKey: resumeKey)
+    }
+
+    // MARK: Native tab bar and header
+
+    /// A tab in the native tab bar was tapped.
+    func tapTab(_ href: String) {
+        callPage("tab", href)
+    }
+
+    /// One of the native header's buttons was tapped: "plus", "heart" or "logo".
+    func headerAction(_ action: String) {
+        callPage("header", action)
+    }
+
+    /// Calls window.__unreel.<function>(<text>) with the text safely quoted.
+    private func callPage(_ function: String, _ argument: String) {
+        guard let data = try? JSONSerialization.data(withJSONObject: [argument]),
+              let quoted = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.__unreel && window.__unreel.\(function).apply(null, \(quoted))", completionHandler: nil)
     }
 
     // MARK: Opening chats and maintenance
@@ -267,6 +292,18 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "haptic", let style = message.body as? String {
             return Haptics.play(style)
+        }
+        if message.name == "chrome", let json = message.body as? String {
+            chrome.update(json: json)   // what the native tab bar and header should show
+            return
+        }
+        if message.name == "logo", let json = message.body as? String {
+            chrome.storeLogo(json: json)
+            // The app draws the logo from now on, so hide the page's copy under it.
+            if ChromeModel.hasLogo {
+                webView.evaluateJavaScript("document.documentElement.classList.add('unreel-native-logo')", completionHandler: nil)
+            }
+            return
         }
         if message.name == "limits", let json = message.body as? String {
             UsageSummary.store(json)   // today's browsing numbers, kept outside the page

@@ -8,7 +8,7 @@ You don't need a Mac or a paid developer account. GitHub builds the app, and Sid
 
 ### 1. Get the IPA
 
-Every push to `main` builds `Unreel.ipa` on GitHub Actions (`.github/workflows/build.yml`). To start one by hand: Actions → Build IPA → Run workflow.
+Every push to `main` builds `Unreel.ipa` on GitHub Actions (`.github/workflows/build.yml`), on a macOS 26 runner with Xcode 26 (needed for Liquid Glass). To start one by hand: Actions → Build IPA → Run workflow.
 
 1. Open the repo's **Actions** tab, pick the latest green **Build IPA** run, and download **Unreel-ipa** under Artifacts. You have to be signed in to GitHub, and this works from Safari on the iPhone too.
 2. The download is a zip. Open it in the Files app (or extract it on a computer) to get `Unreel.ipa`.
@@ -78,7 +78,8 @@ The day's numbers are kept both in the page and in the app, so Reset Cache or a 
 
 ## App feel
 
-- Tab bar and header laid out like the app; haptics; double-tap to like posts and to heart shared posts and reels in chats.
+- **Liquid Glass.** The tab bar and the feed's top buttons are native SwiftUI, so on iOS 26 they're real Liquid Glass: a floating glass tab bar (Home, Messages, Search, Profile, plus Reels if you unblock it) and glass + and heart buttons around the logo. Instagram's page stays underneath and does the work; the glass bars just drive it. Older iOS versions get a frosted-blur version of the same bars.
+- Haptics; double-tap to like posts and to heart shared posts and reels in chats.
 - Comments open as a sheet over the playing reel, most-liked first.
 - Save to Photos in the ⋯ menu of posts, reels and stories. Long-press for full-size profile pictures and Copy Text.
 - No web-style bar above the keyboard, no white flashes, 120 Hz.
@@ -102,7 +103,7 @@ There is no on-screen bar. Open Filters by shaking the phone, or by long-pressin
 
 ## Building on a Mac (alternative)
 
-Only needed if you'd rather build and install with Xcode 15+ instead of GitHub Actions and SideStore.
+Only needed if you'd rather build and install with Xcode 26+ instead of GitHub Actions and SideStore.
 
 ```
 brew install xcodegen
@@ -119,6 +120,7 @@ In Signing & Capabilities, pick your team (a free Apple ID works) and change the
 | `WebViewStore.swift` | Sets up the WKWebView: Safari user agent, persistent login, and script injection at document start (settings, then `limits.js`, then `filter.js`). It blocks `instagram://` handoffs and opens external links in Safari. |
 | `Resources/limits.js` | The gate, sessions, breaks, daily time, quiet hours and the session timer. Decides from the page address whether you are in Messages (free) or browsing. |
 | `Resources/filter.js` | Hooks Instagram's in-page navigation, hides Reels and ads, ends the feed, and adds the app-like tab bar, header, comments sheet, Peek and the rest. |
+| `GlassChrome.swift` | The native Liquid Glass tab bar and feed header. `filter.js` reports what they should show (`postChrome`), and taps call back into the page (`window.__unreel.tab` / `.header`). |
 | `FilterSettings.swift` | Stores every setting and passes it to the scripts as `window.__UNREEL__`. |
 | `UsageSummary.swift` | Keeps the app's copy of the day's browsing numbers and hands it back to `limits.js`. |
 | `SettingsView.swift` / `SetupGuideView.swift` | The Filters screen and the Shortcuts setup guide. |
@@ -133,6 +135,7 @@ npm test
 ```
 
 - `limits.test.js` runs `limits.js` (with `filter.js` loaded beside it) in Chromium against a mock page with a controllable clock: the gate, pause, sessions, breaks, daily time, the 4 AM rollover, quiet hours, free passes, saved numbers and merging.
+- `native.test.js` runs `filter.js` in native-bars mode in Chromium: the tabs and selection it reports, tab and header taps, hiding while typing or under a sheet, and the logo picture it hands to the app.
 - `filter.test.js` runs each script in `tests/filter/` (a mock Instagram page in jsdom exercising one behaviour of `filter.js`) and compares its output with the known-good output in `tests/filter/expected/`. After an intended change, run `node filter.test.js --update` and review the diff.
 
 GitHub Actions runs both on every push (`.github/workflows/test.yml`). The tests use mock pages, so they catch broken logic, not changes Instagram makes to its site.
