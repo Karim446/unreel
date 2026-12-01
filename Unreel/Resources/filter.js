@@ -195,6 +195,7 @@
 
   function check(from) {
     const path = location.pathname;
+    try { setHomeClass(); } catch (_) {}   // the query can change on its own (/ -> /?variant=following)
     if (path === lastPath) return;
     lastPath = path;
     pathChangedAt = Date.now();
@@ -202,7 +203,7 @@
     setHomeClass();
     reportRoute();
     // The app's bars follow the page at once (e.g. the feed header goes away).
-    if (NATIVE) setTimeout(() => updateTabBar(), 0);
+    if (NATIVE) { compact = false; lastScrollTop = 0; setTimeout(() => updateTabBar(), 0); }
     const target = decide(path, from);
     if (target && target !== path) location.replace(target);
   }
@@ -1006,6 +1007,13 @@
   // A tab was tapped, in our web bar or in the app's native one.
   function tapTab(href) {
     if (typeof href !== 'string' || !href.startsWith('/')) return;
+    if (href === '/' && cfg.followingFeed && !isSelected(href, location.pathname)) {
+      pendingHref = '/';
+      pendingUntil = Date.now() + 1500;
+      haptic('light');
+      goFollowing();
+      return;
+    }
     if (isSelected(href, location.pathname)) {
       // Already here: scroll back to the top, like the app.
       const sc = (location.pathname === '/' && feedScroller) || document.scrollingElement || document.documentElement;
@@ -1053,6 +1061,25 @@
       document.documentElement.classList.contains('unreel-under-sheet');
   }
 
+  // Like the app, the tab bar shrinks while you scroll down and comes back when
+  // you scroll up (or reach the top).
+  let compact = false;
+  let lastScrollTop = 0;
+  if (NATIVE) {
+    document.addEventListener('scroll', (e) => {
+      const el = e.target === document ? (document.scrollingElement || document.documentElement) : e.target;
+      if (!el || typeof el.scrollTop !== 'number' || el.clientHeight < window.innerHeight * 0.5) return;
+      const top = el.scrollTop;
+      const delta = top - lastScrollTop;
+      lastScrollTop = top;
+      let next = compact;
+      if (top < 60) next = false;
+      else if (delta > 6) next = true;
+      else if (delta < -6) next = false;
+      if (next !== compact) { compact = next; postChrome(); }
+    }, { capture: true, passive: true });
+  }
+
   let lastChrome = '';
   function postChrome() {
     try { sendChrome(); } catch (_) {}   // never let reporting break the page
@@ -1080,7 +1107,9 @@
       avatar: profile ? imgSrc(profile.on || profile.off) : '',
       showHeader: path === '/' && !typing && !covered && !viewerVideoQuick(),
       headerHeight: Math.round((look && look.height) || 0),
+      compact: compact && !typing,
     };
+    if (tabs.length) sendIcons();
     const json = JSON.stringify(state);
     if (json === lastChrome) return;
     lastChrome = json;
@@ -1463,6 +1492,8 @@
   function feedCss() {
     const rules = [
       '.unreel-home [data-unreel-hide], .unreel-home div:has(> [data-unreel-hide]:only-child) { display: none !important; }',
+      // Following only: nothing from the normal feed (see setHomeClass).
+      '.unreel-not-following main { visibility: hidden !important; }',
     ];
     if (cfg.blockFeedReels) {
       rules.push(`${REEL_POST('.unreel-home')},\n${REEL_WRAPPER('.unreel-home')} { display: none !important; }`);
@@ -1518,7 +1549,14 @@
 
   // Put the feed rules in place right away (this runs before Instagram draws
   // anything), and mark when we're on the home feed so they only apply there.
-  const setHomeClass = () => document.documentElement.classList.toggle('unreel-home', location.pathname === '/');
+  const setHomeClass = () => {
+    const html = document.documentElement;
+    html.classList.toggle('unreel-home', location.pathname === '/');
+    // Following only: the normal (suggested) feed is never shown, not even for a
+    // moment. Its content stays hidden until the address is the Following feed.
+    html.classList.toggle('unreel-not-following', cfg.followingFeed === true && location.pathname === '/' &&
+      !/(^|[?&])variant=following(&|$)/.test(location.search));
+  };
   setHomeClass();
   {
     const early = document.createElement('style');
@@ -2336,6 +2374,106 @@
     };
   }
 
+  // ---- Instagram's icons for the app's native bars --------------------------------
+  // The app draws the tab bar and header itself, with Instagram's exact icons:
+  // each one is drawn into a small picture here (black on transparent, 3x) and
+  // handed over once. The app tints them for light and dark mode.
+  function svgPicture(html, size) {
+    return new Promise((done) => {
+      try {
+        const holder = document.createElement('div');
+        holder.innerHTML = html || '';
+        const svg = holder.querySelector('svg');
+        if (!svg) return done(null);
+        if (!svg.getAttribute('viewBox')) {
+          const w = parseFloat(svg.getAttribute('width')) || 24;
+          const h = parseFloat(svg.getAttribute('height')) || 24;
+          svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+        }
+        svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        svg.setAttribute('width', String(size));
+        svg.setAttribute('height', String(size));
+        svg.setAttribute('color', '#000');
+        svg.removeAttribute('class');
+        svg.removeAttribute('style');
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const px = size * 3;
+            const canvas = document.createElement('canvas');
+            canvas.width = px;
+            canvas.height = px;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(img, 0, 0, px, px);
+            // Dark ink becomes solid, light ink (cut-outs) becomes see-through.
+            const data = ctx.getImageData(0, 0, px, px);
+            const d = data.data;
+            let ink = 0;
+            for (let i = 0; i < d.length; i += 4) {
+              const lum = (d[i] + d[i + 1] + d[i + 2]) / 765;
+              const a = Math.round(d[i + 3] * (1 - lum));
+              d[i] = d[i + 1] = d[i + 2] = 0;
+              d[i + 3] = a;
+              if (a > 0) ink++;
+            }
+            if (!ink) return done(null);
+            ctx.putImageData(data, 0, 0);
+            done(canvas.toDataURL('image/png'));
+          } catch (_) { done(null); }
+        };
+        img.onerror = () => done(null);
+        img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg));
+      } catch (_) { done(null); }
+    });
+  }
+
+  // The selected Messages icon, as the app draws it: filled, with the fold cut out.
+  function filledMessagesIcon(html) {
+    const holder = document.createElement('div');
+    holder.innerHTML = html || '';
+    const svg = holder.querySelector('svg');
+    if (!svg) return html;
+    svg.querySelectorAll('polygon, path').forEach((shape) => shape.setAttribute('fill', '#000'));
+    svg.querySelectorAll('line').forEach((line) => line.setAttribute('stroke', '#fff'));
+    return holder.innerHTML;
+  }
+
+  let iconsSig = '';
+  let iconsBusy = false;
+  async function sendIcons() {
+    if (iconsBusy || !savedNav || !savedNav.items) return;
+    let look = null;
+    try { look = savedHeaderLook(); } catch (_) {}
+    const items = savedNav.items.filter((i) => { const k = tabKind(i.href, i.off || i.on); return k && k !== 'profile'; });
+    const sig = JSON.stringify([items.map((i) => [i.href, i.on, i.off]), look && look.plus, look && look.heart]);
+    if (sig === iconsSig) return;
+    iconsBusy = true;
+    try {
+      const icons = {};
+      for (const item of items) {
+        const kind = tabKind(item.href, item.off || item.on);
+        const offHtml = item.href.startsWith('/direct') ? stripBadge(item.off || item.on) : (item.off || item.on);
+        const onHtml = item.href.startsWith('/direct') ? filledMessagesIcon(offHtml) : (item.on || item.off);
+        const off = await svgPicture(offHtml, 24);
+        const on = await svgPicture(onHtml, 24);
+        if (off) icons[kind] = { off, on: on || off };
+      }
+      const header = {};
+      if (look) {
+        const plus = await svgPicture(look.plus, 24);
+        const heart = await svgPicture(look.heart, 24);
+        if (plus) header.plus = plus;
+        if (heart) header.heart = heart;
+      }
+      if (Object.keys(icons).length) {
+        iconsSig = sig;
+        window.webkit?.messageHandlers?.icons?.postMessage(JSON.stringify({ icons, header }));
+      }
+    } finally {
+      iconsBusy = false;
+    }
+  }
+
   // ---- Logo for the app's native header -------------------------------------------
   // The app draws the feed's header itself. It can't use Instagram's logo as it is
   // (a vector drawing in the page), so the page draws it into a picture once and
@@ -2384,12 +2522,37 @@
   let followTriedFor = null;
   const onFollowingFeed = () => /(^|[?&])variant=following(&|$)/.test(location.search);
 
+  // Straight to the Following feed without reloading. If Instagram doesn't show
+  // it (no Following feed on screen after a moment), load it the plain way once.
+  const FOLLOW_RELOAD_KEY = 'unreel-following-reloaded';
+  function goFollowing() {
+    navigateTo('/?variant=following');
+    const startedAt = Date.now();
+    waitFor(() => !!followingTopBar() || location.pathname !== '/', 2500).then((ok) => {
+      if (ok || location.pathname !== '/' || !onFollowingFeed()) return;
+      let last = 0;
+      try { last = Number(sessionStorage.getItem(FOLLOW_RELOAD_KEY)) || 0; } catch (_) {}
+      if (Date.now() - last < 60000 || Date.now() - startedAt > 10000) return;   // never loop
+      try { sessionStorage.setItem(FOLLOW_RELOAD_KEY, String(Date.now())); } catch (_) {}
+      location.replace('/?variant=following');
+    });
+  }
+
   async function switchToFollowing() {
     if (followSwitching) return;
     followSwitching = true;
     followTriedFor = location.href;
     document.documentElement.classList.add('unreel-switching');
     try {
+      // Fastest: tell Instagram's router to show the Following feed.
+      navigateTo('/?variant=following');
+      if (await waitFor(() => onFollowingFeed() && !!followingTopBar(), 1500)) return;
+      if (location.pathname !== '/') return;
+      if (onFollowingFeed()) {
+        // The address changed but the router may not have redrawn: load it plainly.
+        location.replace('/?variant=following');
+        return;
+      }
       const findLogo = () => document.querySelector('[data-unreel-brand]') ||
         [...document.querySelectorAll('svg[aria-label="Instagram"]')].find((x) => x.getBoundingClientRect().top < 140);
       await waitFor(() => !!findLogo(), 2500);   // the header may still be loading

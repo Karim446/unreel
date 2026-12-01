@@ -450,6 +450,7 @@
       }
       try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (_) {}
     }
+    reportGate(true);
     pauseVideos();
     updateCountdown(kind, now);
   }
@@ -476,7 +477,16 @@
     }
   }
 
+  // The app hides its own bars (drawn above the page) while this screen is up.
+  let gateReported = null;
+  function reportGate(up) {
+    if (up === gateReported) return;
+    gateReported = up;
+    try { window.webkit?.messageHandlers?.limitsGate?.postMessage(up); } catch (_) {}
+  }
+
   function hide() {
+    reportGate(false);
     if (!overlay) return;
     const el = overlay;
     overlay = null;

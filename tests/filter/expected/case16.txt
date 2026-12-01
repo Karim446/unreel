@@ -6,4 +6,3 @@ script never moved the scroll position: true
 card is not a floating overlay: true
 leaving feed restores it: true
 errors: []
-Error: Not implemented: navigation (except hash changes)

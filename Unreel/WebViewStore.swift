@@ -7,6 +7,8 @@ import WebKit
 @MainActor
 final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     static let home = URL(string: "https://www.instagram.com/")!
+    /// Instagram's Following feed: only accounts you follow, newest first.
+    static let followingHome = URL(string: "https://www.instagram.com/?variant=following")!
 
     // Present as mobile Safari so Instagram serves its normal mobile site.
     static let safariUA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
@@ -28,6 +30,11 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     private let filterSource: String
     private let limitsSource: String
     private var appliedConfig: String?
+    /// Home is the Following feed only (Filters → Home shows the Following feed).
+    private var followingOnly = true
+    private var lastHomeRedirect = Date.distantPast
+    /// Where Home goes.
+    var homeURL: URL { followingOnly ? Self.followingHome : Self.home }
     private let refreshControl = UIRefreshControl()
     private var urlObserver: NSKeyValueObservation?
     private var jsAfterLoad: [String] = []
@@ -61,6 +68,8 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         webView.configuration.userContentController.add(self, name: "limits")
         webView.configuration.userContentController.add(self, name: "chrome")
         webView.configuration.userContentController.add(self, name: "logo")
+        webView.configuration.userContentController.add(self, name: "icons")
+        webView.configuration.userContentController.add(self, name: "limitsGate")
         webView.hideKeyboardAccessoryBar()
         webView.customUserAgent = Self.safariUA
         // WebKit's built-in back swipe shows a snapshot of the previous page, and for
@@ -96,6 +105,7 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
 
     /// Installs the page scripts with current settings. Reloads only if settings changed.
     func apply(_ settings: FilterSettings, reloadIfChanged: Bool) {
+        followingOnly = settings.followingFeed
         let config = settings.jsConfig
         guard config != appliedConfig else { return }
         appliedConfig = config
@@ -123,7 +133,14 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         }
     }
 
-    func loadHome() { webView.load(URLRequest(url: Self.home)) }
+    func loadHome() { openPage(homeURL) }
+
+    /// Loads a page, showing the native bars it will have straight away (the page
+    /// confirms a moment later), so nothing pops in after it loads.
+    private func openPage(_ url: URL) {
+        chrome.prime(for: url)
+        webView.load(URLRequest(url: url))
+    }
 
     // MARK: Resume where you left off
 
@@ -133,11 +150,19 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     /// With "Open to Messages" on, always starts in the inbox instead.
     func loadLastLocation(startInMessages: Bool = false) {
         if startInMessages {
-            webView.load(URLRequest(url: URL(string: "direct/inbox/", relativeTo: Self.home)!))
+            openPage(URL(string: "direct/inbox/", relativeTo: Self.home)!)
             return
         }
-        let saved = UserDefaults.standard.url(forKey: Self.resumeKey)
-        webView.load(URLRequest(url: saved ?? Self.home))
+        var target = UserDefaults.standard.url(forKey: Self.resumeKey) ?? homeURL
+        if Self.isPlainHome(target) { target = homeURL }   // the feed is always the Following feed
+        openPage(target)
+    }
+
+    /// instagram.com's normal feed (not the Following feed).
+    static func isPlainHome(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), host.hasSuffix("instagram.com") else { return false }
+        let path = url.absoluteURL.path.isEmpty ? "/" : url.absoluteURL.path
+        return path == "/" && !(url.query ?? "").contains("variant=following")
     }
 
     private static func rememberLocation(_ url: URL?) {
@@ -171,7 +196,7 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
     // MARK: Opening chats and maintenance
 
     func openThread(_ id: String) {
-        webView.load(URLRequest(url: URL(string: "direct/t/\(id)/", relativeTo: Self.home)!))
+        openPage(URL(string: "direct/t/\(id)/", relativeTo: Self.home)!)
     }
 
     /// Clears cached pages, images and saved page data (not your login), then reloads.
@@ -202,10 +227,10 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         case .filters:
             break   // handled by the router (opens the settings sheet)
         case .messages:
-            webView.load(URLRequest(url: URL(string: "direct/inbox/", relativeTo: Self.home)!))
+            openPage(URL(string: "direct/inbox/", relativeTo: Self.home)!)
         case .newPost:
             // Go to the feed, then tap Instagram's own "New post" button once it has rendered.
-            jsAfterLoad.append("window.__unreel && window.__unreel.newPost()")
+            jsAfterLoad.append("window.__unreel && window.__unreel.header('plus')")
             loadHome()
         }
     }
@@ -221,7 +246,7 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         case "inbox", "direct", "dm": target = "direct/inbox/"
         default: target = ""
         }
-        webView.load(URLRequest(url: URL(string: target, relativeTo: Self.home)!))
+        openPage(URL(string: target, relativeTo: Self.home)!)
     }
 
     @objc private func pullToRefresh() { webView.reload() }
@@ -295,6 +320,14 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         }
         if message.name == "chrome", let json = message.body as? String {
             chrome.update(json: json)   // what the native tab bar and header should show
+            return
+        }
+        if message.name == "icons", let json = message.body as? String {
+            chrome.storeIcons(json: json)   // Instagram's own icons for the native bars
+            return
+        }
+        if message.name == "limitsGate", let up = message.body as? Bool {
+            chrome.setGate(up)   // the limits screen is up: hide the native bars
             return
         }
         if message.name == "logo", let json = message.body as? String {
@@ -394,6 +427,15 @@ final class WebViewStore: NSObject, ObservableObject, WKNavigationDelegate, WKUI
         if isMainFrame, !Self.isAllowed(url.host?.lowercased() ?? "") {
             UIApplication.shared.open(url)
             return decisionHandler(.cancel)
+        }
+        // Following only: a full load of the normal feed (a reload, a link, a
+        // redirect after logging in) becomes the Following feed instead. At most
+        // once every few seconds, so it can never bounce back and forth.
+        if isMainFrame, followingOnly, Self.isPlainHome(url), Date().timeIntervalSince(lastHomeRedirect) > 5 {
+            lastHomeRedirect = Date()
+            decisionHandler(.cancel)
+            openPage(Self.followingHome)
+            return
         }
         decisionHandler(.allow)
     }

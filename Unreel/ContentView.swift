@@ -22,7 +22,6 @@ struct ContentView: View {
                         pageColor: Color(uiColor: store.pageColor),
                         onTab: { store.tapTab($0) },
                         onHeader: { store.headerAction($0) })
-                .opacity(store.hasLoaded ? 1 : 0)
         }
         // The whole screen ignores the keyboard; WebContainerView makes room for it
         // itself in one instant step. (Ignoring it on the web view alone still let

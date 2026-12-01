@@ -10,4 +10,3 @@ errors (inbox): []
 errors (stories): []
 dm: img sizes = null
 errors (dm): []
-Error: Not implemented: navigation (except hash changes)

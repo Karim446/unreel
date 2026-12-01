@@ -273,6 +273,94 @@ test('native mode off: the web tab bar is drawn as before and nothing is sent', 
   await t.close();
 });
 
+test('following only: the normal feed’s content is hidden from the first frame', async () => {
+  const t = await open({ config: { followingFeed: true } });
+  const hidden = await t.page.evaluate(() => [document.documentElement.classList.contains('unreel-not-following'), getComputedStyle(document.querySelector('main')).visibility]);
+  assert.deepEqual(hidden, [true, 'hidden']);
+  await t.close();
+  const t2 = await open({ config: { followingFeed: true }, url: 'https://www.instagram.com/?variant=following' });
+  assert.equal(await t2.page.evaluate(() => getComputedStyle(document.querySelector('main')).visibility), 'visible');
+  await t2.close();
+  const t3 = await open({ config: { followingFeed: false } });
+  assert.equal(await t3.page.evaluate(() => getComputedStyle(document.querySelector('main')).visibility), 'visible', 'setting off: normal feed');
+  await t3.close();
+});
+
+test('following only: the home feed switches itself to the Following address', async () => {
+  const t = await open({ config: { followingFeed: true } });
+  await t.settle();
+  await sleep(2500);
+  assert.match(await t.page.evaluate(() => location.search), /variant=following/);
+  assert.equal(await t.page.evaluate(() => getComputedStyle(document.querySelector('main')).visibility), 'visible');
+  await t.close();
+});
+
+test('following only: the Home tab goes to the Following feed', async () => {
+  const t = await open({ config: { followingFeed: true }, url: 'https://www.instagram.com/direct/inbox/' });
+  await t.settle();
+  await t.page.evaluate(() => window.__unreel.tab('/'));
+  await sleep(400);
+  assert.equal(await t.page.evaluate(() => location.pathname + location.search), '/?variant=following');
+  const st = await until(t, (s) => s.tabs.some((x) => x.kind === 'home' && x.selected));
+  assert.equal(st.showHeader, true);
+  await t.close();
+});
+
+test('Instagram’s own icons are sent to the app as pictures, with a filled Messages icon', async () => {
+  const t = await open();
+  await t.settle();
+  await until(t, (s) => s.showTabs);
+  let sent = [];
+  for (let i = 0; i < 30 && !sent.length; i++) { await sleep(100); sent = await t.msgs('icons'); }
+  assert.equal(sent.length, 1, 'sent once');
+  const { icons, header } = JSON.parse(sent[0]);
+  assert.deepEqual(Object.keys(icons).sort(), ['home', 'messages', 'search']);
+  for (const k of Object.keys(icons)) {
+    assert.match(icons[k].off, /^data:image\/png;base64,/);
+    assert.match(icons[k].on, /^data:image\/png;base64,/);
+  }
+  assert.match(header.plus, /^data:image\/png;base64,/);
+  assert.match(header.heart, /^data:image\/png;base64,/);
+  const size = await t.page.evaluate((src) => new Promise((ok) => { const i = new Image(); i.onload = () => ok([i.width, i.height]); i.src = src; }), icons.home.off);
+  assert.deepEqual(size, [72, 72]);
+  // Pixels are black with varying transparency (so the app can tint them).
+  const colors = await t.page.evaluate((src) => new Promise((ok) => { const i = new Image(); i.onload = () => { const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; const x = c.getContext('2d'); x.drawImage(i, 0, 0); const d = x.getImageData(0, 0, c.width, c.height).data; let colored = 0, ink = 0; for (let k = 0; k < d.length; k += 4) { if (d[k + 3]) { ink++; if (d[k] || d[k + 1] || d[k + 2]) colored++; } } ok([ink, colored]); }; i.src = src; }), icons.messages.on);
+  assert.ok(colors[0] > 500, 'ink');
+  assert.equal(colors[1], 0, 'only black ink');
+  await t.page.evaluate(() => window.__unreel.chrome());
+  await sleep(300);
+  assert.equal((await t.msgs('icons')).length, 1, 'not sent again when nothing changed');
+  await t.close();
+});
+
+
+test('the tab bar shrinks while scrolling down and comes back scrolling up', async () => {
+  const t = await open();
+  await t.settle();
+  await until(t, (s) => s.showTabs);
+  for (const y of [100, 300, 500]) { await t.page.evaluate((y) => window.scrollTo(0, y), y); await sleep(60); }
+  await until(t, (s) => s.compact === true);
+  for (const y of [450, 380]) { await t.page.evaluate((y) => window.scrollTo(0, y), y); await sleep(60); }
+  await until(t, (s) => s.compact === false);
+  await t.close();
+});
+
+test('the limits screen tells the app straight away', async () => {
+  const LIMITS = fs.readFileSync(path.join(RES, 'limits.js'), 'utf8');
+  const context = await browser.newContext({ ...devices['iPhone 13'] });
+  await context.addCookies([{ name: 'ds_user_id', value: '1', domain: '.instagram.com', path: '/' }]);
+  const page = await context.newPage();
+  await page.route('**/*', (r) => r.fulfill({ contentType: 'text/html', body: PAGE }));
+  await page.addInitScript(`window.__msgs = []; window.webkit = { messageHandlers: new Proxy({}, { get: (_, n) => ({ postMessage: (b) => window.__msgs.push([n, b]) }) }) }; window.__UNREEL__ = { limits: { on: true, pauseSec: 0 } };`);
+  await page.addInitScript(`(() => { const run = () => { ${LIMITS}\n }; if (document.documentElement) run(); else { const o = new MutationObserver(() => { if (document.documentElement) { o.disconnect(); run(); } }); o.observe(document, { childList: true }); } })();`);
+  await page.goto('https://www.instagram.com/');
+  const gate = () => page.evaluate(() => window.__msgs.filter((m) => m[0] === 'limitsGate').map((m) => m[1]));
+  assert.deepEqual(await gate(), [true]);
+  await page.evaluate(() => document.querySelector('#unreel-limits button[data-act="start"]').click());
+  assert.deepEqual(await gate(), [true, false]);
+  await context.close();
+});
+
 (async () => {
   browser = await chromium.launch();
   let failed = 0;

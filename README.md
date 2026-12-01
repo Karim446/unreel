@@ -71,14 +71,14 @@ The day's numbers are kept both in the page and in the app, so Reset Cache or a 
 
 - The Reels tab is hidden, and visiting /reels/ redirects to your DMs.
 - Reels (any video post) and ads are removed from the home feed; the feed ends with an "all caught up" card instead of scrolling through blank space.
-- Home can show the Following feed (accounts you follow, newest first), looking exactly like the normal feed.
+- Home shows only the Following feed (accounts you follow, newest first), even after a refresh. The normal, suggested feed is never shown, not even for a moment while switching. Turn this off in Filters if you want the normal feed back.
 - Reels your friends send in DMs still play, one at a time. Swiping to another Reel sends you back to the chat.
 - The Explore grid is hidden while search keeps working.
 - Hide your online status and typing indicator. Peek: long-press a chat in the inbox to read it without sending "Seen".
 
 ## App feel
 
-- **Liquid Glass.** The tab bar and the feed's top buttons are native SwiftUI, so on iOS 26 they're real Liquid Glass: a floating glass tab bar (Home, Messages, Search, Profile, plus Reels if you unblock it) and glass + and heart buttons around the logo. Instagram's page stays underneath and does the work; the glass bars just drive it. Older iOS versions get a frosted-blur version of the same bars.
+- **Liquid Glass.** The tab bar and the feed's top bar are native SwiftUI, so on iOS 26 the tab bar is real Liquid Glass: a floating glass bar (Home, Messages, Search, Profile, plus Reels if you unblock it) that shrinks to the current tab while you scroll down, like the app. Both bars use Instagram's own icons (the page hands them over as pictures on first launch) and appear from the first frame, before the page loads. Instagram's page stays underneath and does the work; the glass bars just drive it. Older iOS versions get a frosted-blur version of the same bars.
 - Haptics; double-tap to like posts and to heart shared posts and reels in chats.
 - Comments open as a sheet over the playing reel, most-liked first.
 - Save to Photos in the ⋯ menu of posts, reels and stories. Long-press for full-size profile pictures and Copy Text.

@@ -190,7 +190,7 @@ struct SettingsView: View {
             Toggle("Home shows the Following feed", isOn: $settings.followingFeed)
             Toggle("Open to Messages", isOn: $settings.startInMessages)
         } footer: {
-            Text("The Following feed has only posts from accounts you follow, newest first, with no suggested posts, and it ends when you've seen everything new. Open to Messages starts the app in your inbox every time instead of where you left off.")
+            Text("Home only ever shows posts from accounts you follow, newest first: no suggested posts, even after a refresh, and it ends when you've seen everything new. Open to Messages starts the app in your inbox every time instead of where you left off.")
         }
         .disabled(!unlocked)
 
