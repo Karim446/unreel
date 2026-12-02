@@ -204,6 +204,20 @@
     reportRoute();
     // The app's bars follow the page at once (e.g. the feed header goes away).
     if (NATIVE) { compact = false; lastScrollTop = 0; setTimeout(() => updateTabBar(), 0); }
+    // Story viewer open: drop the cover. Back from it: straight to the Following feed.
+    if (path.startsWith('/stories/')) {
+      storyHopUntil = 0;
+      setTimeout(hideStoryCover, 350);
+    }
+    if (from && from.startsWith('/stories/') && !path.startsWith('/stories/')) {
+      trayHoldUntil = Date.now() + TRAY_HOLD_MS;   // keep the row as it was for a moment
+    }
+    if (path.startsWith('/stories/')) {
+      // (cover handled above)
+    } else if (from && from.startsWith('/stories/') && path === '/' && cfg.followingFeed && !onFollowingFeed()) {
+      followTriedFor = location.href;   // goFollowing handles it
+      goFollowing();
+    }
     setTimeout(() => { try { updateTray(); } catch (_) {} }, 0);   // stories row only on the feed
     const target = decide(path, from);
     if (target && target !== path) location.replace(target);
@@ -1058,7 +1072,7 @@
   function coveredNow() {
     const gate = document.getElementById('unreel-limits');
     if (gate && !gate.classList.contains('out')) return true;
-    return !!document.querySelector('#unreel-comments, #unreel-sheet, #unreel-viewer') ||
+    return !!document.querySelector('#unreel-comments, #unreel-sheet, #unreel-viewer, #unreel-story-cover') ||
       document.documentElement.classList.contains('unreel-under-sheet');
   }
 
@@ -2487,6 +2501,27 @@
   try { trayData = JSON.parse(localStorage.getItem(TRAY_KEY) || 'null'); } catch (_) {}
   let trayFetching = false;
   let trayFetchedAt = 0;
+  // Coming back from a story, the row stays exactly as it was for a few seconds
+  // (like the app) before a fresh list moves or removes anyone.
+  const TRAY_HOLD_MS = 5000;
+  let trayHoldUntil = 0;
+  let pendingTray = null;
+  let pendingTimer = null;
+
+  function setTrayData(data) {
+    if (Date.now() < trayHoldUntil) {
+      pendingTray = data;
+      clearTimeout(pendingTimer);
+      pendingTimer = setTimeout(() => {
+        const next = pendingTray;
+        pendingTray = null;
+        if (next) setTrayData(next);
+      }, trayHoldUntil - Date.now() + 20);
+      return;
+    }
+    trayData = data;
+    updateTray();
+  }
 
   async function fetchTray() {
     if (trayFetching) return;
@@ -2515,9 +2550,9 @@
       }
       // Yours first; otherwise Instagram's order (unseen first already).
       items.sort((a, b) => Number(b.me) - Number(a.me));
-      trayData = { at: Date.now(), items };
-      try { localStorage.setItem(TRAY_KEY, JSON.stringify(trayData)); } catch (_) {}
-      updateTray();
+      const fresh = { at: Date.now(), items };
+      try { localStorage.setItem(TRAY_KEY, JSON.stringify(fresh)); } catch (_) {}
+      setTrayData(fresh);
     } catch (_) {
       // Leave the last list (or none) in place.
     } finally {
@@ -2543,13 +2578,23 @@
         `<img src="${esc(i.pic)}" alt="" draggable="false"></span><span class="us-name">${esc(i.me ? 'Your story' : i.username)}</span></button>`;
     }).join('');
     if (tray.dataset.sig === html) return;   // unchanged: keep the row's scroll position
-    tray.dataset.sig = html;
     let row = tray.querySelector('.us-row');
     if (!row) {
       row = document.createElement('div');
       row.className = 'us-row';
       tray.appendChild(row);
     }
+    // Anyone no longer in the list shrinks away first, instead of vanishing.
+    const keep = new Set(items.map((i) => i.username));
+    const leaving = [...row.querySelectorAll('.us-item:not(.us-leaving)')].filter((b) => !keep.has(b.dataset.user));
+    if (leaving.length) {
+      tray.dataset.leaving = '1';
+      leaving.forEach((b) => b.classList.add('us-leaving'));
+      setTimeout(() => { delete tray.dataset.leaving; renderTray(tray); }, 320);
+      return;
+    }
+    if (tray.dataset.leaving) return;   // finishing the animation first
+    tray.dataset.sig = html;
     row.innerHTML = html;
   }
 
@@ -2597,19 +2642,123 @@
       if (tray) renderTray(tray);
     }
     trayFetchedAt = 0;   // fetch fresh rings when you come back
-    const href = `/stories/${encodeURIComponent(username)}/`;
-    navigateTo(href);
-    // If Instagram's router didn't open the viewer (the row is still on screen),
-    // load it the plain way.
-    setTimeout(() => {
-      const tray = document.getElementById('unreel-stories');
-      if (!location.pathname.startsWith('/stories/') || !tray || !tray.isConnected) return;
-      const r = tray.getBoundingClientRect();
-      if (r.height <= 0 || r.bottom < 0 || r.top > window.innerHeight) return;
-      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-      if (hit && tray.contains(hit)) location.assign(href);
-    }, 1500);
+    openStory(username);
   }
+
+  // Opening a story the way the app does: through Instagram's own stories row
+  // (on the normal feed, kept invisible), so its viewer moves on to the next
+  // person by itself and swipes work. A black screen covers the hop, like the
+  // app's story opening. If that row can't be found, the person's stories open
+  // directly instead.
+  let storyHopUntil = 0;
+  async function openStory(username) {
+    showStoryCover();
+    storyHopUntil = Date.now() + 6000;
+    navigateTo('/');
+    let button = null;
+    await waitFor(() => !!(button = igStoryButton(username)), 2500);
+    if (button && location.pathname === '/') {
+      if (!pressViaReact(button)) button.click();
+    }
+    if (!(await waitFor(() => location.pathname.startsWith('/stories/'), button ? 1800 : 0))) {
+      const href = `/stories/${encodeURIComponent(username)}/`;
+      navigateTo(href);
+      if (!(await waitFor(() => location.pathname.startsWith('/stories/'), 1200))) location.assign(href);
+    }
+  }
+
+  // Instagram's own button for someone's story in its row at the top of the normal feed.
+  function igStoryButton(username) {
+    const name = username.toLowerCase();
+    const main = document.querySelector('main');
+    if (!main) return null;
+    for (const el of main.querySelectorAll('button, [role="button"], [role="menuitem"], a[href^="/stories/"]')) {
+      if (el.closest('#unreel-stories')) continue;
+      const label = (el.getAttribute('aria-label') || '').toLowerCase();
+      const href = (el.getAttribute('href') || '').toLowerCase();
+      const text = (el.textContent || '').trim().toLowerCase();
+      const match = href.startsWith(`/stories/${name}/`) ||
+        (label.includes('stor') && label.split(/[\s,]+/).includes(name)) ||
+        (text === name && !!el.querySelector('img, canvas'));
+      if (match) return el;
+    }
+    return null;
+  }
+
+  function showStoryCover() {
+    let cover = document.getElementById('unreel-story-cover');
+    if (!cover) {
+      cover = document.createElement('div');
+      cover.id = 'unreel-story-cover';
+      cover.innerHTML = '<div class="usc-spin"></div>';
+      document.documentElement.appendChild(cover);
+      requestAnimationFrame(() => cover.classList.add('show'));
+    }
+    postChrome();
+    clearTimeout(showStoryCover.timer);
+    showStoryCover.timer = setTimeout(hideStoryCover, 4500);   // never stuck
+  }
+  function hideStoryCover() {
+    const cover = document.getElementById('unreel-story-cover');
+    if (!cover) return;
+    cover.classList.remove('show');
+    setTimeout(() => { cover.remove(); postChrome(); }, 220);
+  }
+
+  // ---- Story viewer gestures, like the app ----------------------------------------
+  // Swipe left: next person. Swipe right: previous person. Swipe down: close.
+  // Instagram's web viewer only has tap zones and buttons, so a swipe presses
+  // its Next / Previous button until the person changes.
+  const storyUser = () => (location.pathname.match(/^\/stories\/([^/]+)/) || [])[1] || '';
+  const storyButton = (label) => {
+    const el = document.querySelector(`[aria-label="${label}"]`);
+    return el ? (el.closest('button, [role="button"]') || el) : null;
+  };
+  let storySkipping = false;
+  async function skipStoryPerson(dir) {
+    if (storySkipping) return;
+    storySkipping = true;
+    haptic('light');
+    try {
+      const start = storyUser();
+      for (let i = 0; i < 40 && storyUser() === start && location.pathname.startsWith('/stories/'); i++) {
+        const button = storyButton(dir > 0 ? 'Next' : 'Previous');
+        if (!button) break;
+        fire(button);
+        await sleep(90);
+      }
+    } finally {
+      storySkipping = false;
+    }
+  }
+  function closeStory() {
+    const button = storyButton('Close');
+    haptic('light');
+    if (button) fire(button);
+    else history.back();
+  }
+  let storyTouch = null;
+  document.addEventListener('touchstart', (e) => {
+    if (!location.pathname.startsWith('/stories/') || e.touches.length !== 1) { storyTouch = null; return; }
+    const t = e.touches[0];
+    storyTouch = { x: t.clientX, y: t.clientY, at: Date.now() };
+  }, { capture: true, passive: true });
+  document.addEventListener('touchend', (e) => {
+    const start = storyTouch;
+    storyTouch = null;
+    if (!start || !location.pathname.startsWith('/stories/')) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - start.x;
+    const dy = t.clientY - start.y;
+    if (Date.now() - start.at > 700) return;   // a hold (pause), not a swipe
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      if (e.cancelable) e.preventDefault();   // not also a tap on the viewer
+      skipStoryPerson(dx < 0 ? 1 : -1);
+    } else if (dy > 90 && dy > Math.abs(dx) * 1.5) {
+      if (e.cancelable) e.preventDefault();
+      closeStory();
+    }
+  }, { capture: true, passive: false });
 
   // ---- Logo for the app's native header -------------------------------------------
   // The app draws the feed's header itself. It can't use Instagram's logo as it is
@@ -2717,6 +2866,7 @@
 
   function updateFollowingFeed() {
     if (!cfg.followingFeed || location.pathname !== '/' || onFollowingFeed()) return;
+    if (Date.now() < storyHopUntil) return;   // on the way to a story
     if (followTriedFor === location.href) return;   // one attempt per visit
     try {
       if (sessionStorage.getItem('unreel-skip-following')) {   // you tapped + : stay here for New Post
@@ -3401,15 +3551,21 @@
     '#unreel-caught-up.show { opacity: 1; }',
     // Stories row on the Following feed, like the app's.
     '#unreel-stories { padding: 6px 0 10px; border-bottom: 0.5px solid rgba(127,127,127,0.22); color: inherit; }',
-    '#unreel-stories .us-row { display: flex; gap: 12px; overflow-x: auto; overflow-y: hidden; padding: 0 10px; scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }',
+    '#unreel-stories .us-row { display: flex; gap: 10px; overflow-x: auto; overflow-y: hidden; padding: 0 10px; scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }',
     '#unreel-stories .us-row::-webkit-scrollbar { display: none; }',
-    '#unreel-stories .us-item { flex: 0 0 auto; width: 74px; display: flex; flex-direction: column; align-items: center; gap: 5px; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: 12px -apple-system, system-ui, sans-serif; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }',
+    '#unreel-story-cover { position: fixed; inset: 0; z-index: 2147483600; background: #000; opacity: 0; transition: opacity .18s ease; display: flex; align-items: center; justify-content: center; }',
+    '#unreel-story-cover.show { opacity: 1; }',
+    '#unreel-story-cover .usc-spin { width: 28px; height: 28px; border-radius: 50%; border: 2.5px solid rgba(255,255,255,0.25); border-top-color: #fff; animation: unreel-spin .8s linear infinite; opacity: 0; animation-delay: .4s; animation-fill-mode: forwards; }',
+    '@keyframes unreel-spin { from { transform: rotate(0deg); opacity: 1; } to { transform: rotate(360deg); opacity: 1; } }',
+    '#unreel-stories .us-item { flex: 0 0 auto; width: 86px; display: flex; flex-direction: column; align-items: center; gap: 6px; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: 13px -apple-system, system-ui, sans-serif; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }',
     '#unreel-stories .us-item:active .us-ring { transform: scale(0.96); }',
-    '#unreel-stories .us-ring { display: block; width: 70px; height: 70px; border-radius: 50%; padding: 1px; box-sizing: border-box; background: rgba(127,127,127,0.4); transition: transform .12s ease; }',
-    '#unreel-stories .us-ring.new { padding: 2.5px; background: linear-gradient(45deg, #feda75 0%, #fa7e1e 25%, #d62976 50%, #962fbf 75%, #4f5bd5 100%); }',
-    '#unreel-stories .us-ring.cf { padding: 2.5px; background: #1cd14f; }',
+    '#unreel-stories .us-item { transition: opacity .3s ease, transform .3s ease, width .3s ease, margin .3s ease; }',
+    '#unreel-stories .us-item.us-leaving { opacity: 0; transform: scale(0.6); width: 0; margin-right: -10px; overflow: hidden; }',
+    '#unreel-stories .us-ring { display: block; width: 84px; height: 84px; border-radius: 50%; padding: 1px; box-sizing: border-box; background: rgba(127,127,127,0.4); transition: transform .12s ease; }',
+    '#unreel-stories .us-ring.new { padding: 3px; background: linear-gradient(45deg, #feda75 0%, #fa7e1e 25%, #d62976 50%, #962fbf 75%, #4f5bd5 100%); }',
+    '#unreel-stories .us-ring.cf { padding: 3px; background: #1cd14f; }',
     '#unreel-stories .us-ring img { display: block; width: 100%; height: 100%; box-sizing: border-box; border-radius: 50%; object-fit: cover; border: 3px solid var(--unreel-page-bg, #fff); background: rgba(127,127,127,0.2); -webkit-user-select: none; user-select: none; }',
-    '#unreel-stories .us-name { max-width: 74px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: -0.1px; }',
+    '#unreel-stories .us-name { max-width: 86px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: -0.1px; }',
     '@media (prefers-color-scheme: light) { #unreel-caught-up { color: #000; } }',
     '#unreel-caught-up .unreel-check { width: 64px; height: 64px; margin: 0 auto 14px; border-radius: 50%; border: 2px solid currentColor; display: flex; align-items: center; justify-content: center; font-size: 30px; opacity: 0.9; }',
     '#unreel-caught-up .unreel-title { font-size: 20px; font-weight: 600; }',

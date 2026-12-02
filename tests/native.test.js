@@ -411,8 +411,10 @@ test('stories row: tapping opens that story and marks it seen', async () => {
   await t.settle();
   for (let i = 0; i < 30 && !(await trayState(t)); i++) await sleep(100);
   await t.page.evaluate(() => document.querySelector('#unreel-stories [data-user="alex"] img').click());
-  await sleep(200);
-  assert.equal(await t.page.evaluate(() => location.pathname), '/stories/alex/');
+  assert.equal(await t.page.evaluate(() => !!document.getElementById('unreel-story-cover')), true, 'black cover while opening');
+  await until(t, (s) => !s.showTabs && !s.showHeader);
+  await sleep(3200);
+  assert.equal(await t.page.evaluate(() => location.pathname), '/stories/alex/', 'no Instagram row here: opened directly');
   const saved = await t.page.evaluate(() => JSON.parse(localStorage.getItem('unreel-tray-v1')));
   assert.equal(saved.items.find((i) => i.username === 'alex').unseen, false);
   await t.close();
@@ -450,6 +452,97 @@ test('stories row: not on other pages, not with the normal feed, and a failed li
   await t.page.evaluate(() => window.__unreel.tab('/explore/'));
   await sleep(800);
   assert.equal(await trayState(t), null, 'removed when you leave the feed');
+  await t.close();
+});
+
+test('stories: opened through Instagram’s own row when it’s there, so its viewer carries on', async () => {
+  const t = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: TRAY });
+  await t.settle();
+  for (let i = 0; i < 30 && !(await trayState(t)); i++) await sleep(100);
+  // Instagram's normal feed has its own stories row; stand in for it.
+  await t.page.evaluate(() => {
+    const b = document.createElement('button');
+    b.setAttribute('aria-label', 'Story by sam, not seen');
+    b.innerHTML = '<img alt="">';
+    b.addEventListener('click', () => { window.__igTrayClicked = true; history.pushState({}, '', '/stories/sam/123/'); dispatchEvent(new PopStateEvent('popstate')); });
+    document.querySelector('main').prepend(b);
+  });
+  await t.page.evaluate(() => document.querySelector('#unreel-stories [data-user="sam"]').click());
+  await sleep(1500);
+  assert.equal(await t.page.evaluate(() => window.__igTrayClicked === true), true, 'Instagram’s own button was pressed');
+  assert.equal(await t.page.evaluate(() => location.pathname), '/stories/sam/123/');
+  await sleep(700);
+  assert.equal(await t.page.evaluate(() => !!document.getElementById('unreel-story-cover')), false, 'cover gone once the viewer is up');
+  // Closing the viewer lands back on the Following feed, not the normal one.
+  await t.page.evaluate(() => { history.pushState({}, '', '/'); dispatchEvent(new PopStateEvent('popstate')); });
+  await sleep(600);
+  assert.equal(await t.page.evaluate(() => location.pathname + location.search), '/?variant=following');
+  await t.close();
+});
+
+test('story viewer: swipe left skips to the next person, swipe down closes', async () => {
+  const t = await open({ url: 'https://www.instagram.com/stories/alex/1/' });
+  // A stand-in viewer: Next moves through alex's 3 stories, then to sam.
+  await t.page.evaluate(() => {
+    let n = 1, user = 'alex';
+    window.__presses = 0;
+    const mk = (label, fn) => { const b = document.createElement('button'); b.innerHTML = `<svg aria-label="${label}" width="20" height="20"></svg>`; b.style.cssText = 'position:fixed;top:50%;width:40px;height:40px'; b.addEventListener('click', fn); document.body.appendChild(b); };
+    mk('Next', () => { window.__presses++; n++; if (n > 3 && user === 'alex') { user = 'sam'; n = 1; } history.pushState({}, '', `/stories/${user}/${n}/`); });
+    mk('Close', () => { window.__closed = true; });
+  });
+  const swipe = (x1, y1, x2, y2) => t.page.evaluate(([x1, y1, x2, y2]) => {
+    const target = document.elementFromPoint(200, 400) || document.body;
+    const touch = (x, y) => new Touch({ identifier: 1, target, clientX: x, clientY: y });
+    target.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [touch(x1, y1)], changedTouches: [touch(x1, y1)] }));
+    target.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], changedTouches: [touch(x2, y2)] }));
+  }, [x1, y1, x2, y2]);
+  await swipe(300, 400, 120, 410);
+  await sleep(800);
+  assert.equal(await t.page.evaluate(() => location.pathname), '/stories/sam/1/');
+  assert.equal(await t.page.evaluate(() => window.__presses), 3, 'stopped as soon as the person changed');
+  await swipe(200, 300, 205, 500);
+  await sleep(200);
+  assert.equal(await t.page.evaluate(() => window.__closed === true), true);
+  // a small move is a tap, not a swipe
+  await t.page.evaluate(() => { window.__presses = 0; });
+  await swipe(200, 400, 215, 405);
+  await sleep(300);
+  assert.equal(await t.page.evaluate(() => window.__presses), 0);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
+
+test('stories row: bubbles are app-sized', async () => {
+  const t = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: TRAY });
+  await t.settle();
+  for (let i = 0; i < 30 && !(await trayState(t)); i++) await sleep(100);
+  const w = await t.page.evaluate(() => document.querySelector('#unreel-stories .us-ring').getBoundingClientRect().width);
+  assert.equal(Math.round(w), 84);
+  await t.close();
+});
+
+test('stories row: after watching, the row stays as it was for 5 s, then updates', async () => {
+  let list = TRAY;
+  const t = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: (route) => route.fulfill({ contentType: 'application/json', body: JSON.stringify(list) }) });
+  await t.settle();
+  for (let i = 0; i < 30 && !(await trayState(t)); i++) await sleep(100);
+  await t.page.evaluate(() => document.querySelector('#unreel-stories [data-user="sam"]').click());
+  await sleep(3200);
+  assert.equal(await t.page.evaluate(() => location.pathname), '/stories/sam/');
+  // Instagram's next list no longer has sam (and alex is now seen).
+  list = { tray: TRAY.tray.filter((x) => x.user.username !== 'sam').map((x) => x.user.username === 'alex' ? { ...x, seen: 999 } : x) };
+  await t.page.evaluate(() => { history.pushState({}, '', '/?variant=following'); dispatchEvent(new PopStateEvent('popstate')); });
+  const names = async () => ((await trayState(t)) || { items: [] }).items.map((x) => x[0]);
+  await sleep(2000);
+  assert.ok((await names()).includes('sam'), 'still there after 2 s');
+  const ring = (await trayState(t)).items.find((x) => x[0] === 'sam')[2];
+  assert.equal(ring, 'us-ring', 'and shown as seen');
+  await sleep(2500);
+  assert.ok((await names()).includes('sam'), 'still there after 4.5 s');
+  await sleep(1800);
+  assert.ok(!(await names()).includes('sam'), 'gone after 5 s');
+  assert.equal((await trayState(t)).items.find((x) => x[0] === 'alex')[2], 'us-ring', 'rings updated too');
+  assert.deepEqual(t.errors, []);
   await t.close();
 });
 
