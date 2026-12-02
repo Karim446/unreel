@@ -204,6 +204,7 @@
     reportRoute();
     // The app's bars follow the page at once (e.g. the feed header goes away).
     if (NATIVE) { compact = false; lastScrollTop = 0; setTimeout(() => updateTabBar(), 0); }
+    setTimeout(() => { try { updateTray(); } catch (_) {} }, 0);   // stories row only on the feed
     const target = decide(path, from);
     if (target && target !== path) location.replace(target);
   }
@@ -2474,6 +2475,142 @@
     }
   }
 
+  // ---- Stories on the Following feed ----------------------------------------------
+  // Instagram's Following feed has no stories row, so Unreel adds one at the top,
+  // like the app's: the stories of accounts you follow, unseen ones with the
+  // colored ring (green for Close Friends), yours first. Tapping one opens
+  // Instagram's own story viewer. The list comes from the same address Instagram's
+  // feed uses for its row, and is kept so it shows instantly next time.
+  const TRAY_KEY = 'unreel-tray-v1';
+  const TRAY_REFRESH_MS = 60000;
+  let trayData = null;
+  try { trayData = JSON.parse(localStorage.getItem(TRAY_KEY) || 'null'); } catch (_) {}
+  let trayFetching = false;
+  let trayFetchedAt = 0;
+
+  async function fetchTray() {
+    if (trayFetching) return;
+    trayFetching = true;
+    trayFetchedAt = Date.now();
+    try {
+      const res = await fetch('/api/v1/feed/reels_tray/', {
+        credentials: 'include',
+        headers: { ...IG_HEADERS, 'x-csrftoken': csrfToken() },
+      });
+      if (!res.ok) return;
+      const json = await res.json();
+      if (!json || !Array.isArray(json.tray)) return;
+      const me = (document.cookie.match(/(?:^|;\s*)ds_user_id=(\d+)/) || [])[1] || '';
+      const items = [];
+      for (const t of json.tray) {
+        const u = (t && t.user) || {};
+        if (!u.username || !u.profile_pic_url) continue;
+        items.push({
+          username: String(u.username),
+          pic: String(u.profile_pic_url),
+          unseen: Number(t.latest_reel_media || 0) > Number(t.seen || 0),
+          cf: !!t.has_besties_media,
+          me: !!me && String(u.pk || u.pk_id || u.id || '') === me,
+        });
+      }
+      // Yours first; otherwise Instagram's order (unseen first already).
+      items.sort((a, b) => Number(b.me) - Number(a.me));
+      trayData = { at: Date.now(), items };
+      try { localStorage.setItem(TRAY_KEY, JSON.stringify(trayData)); } catch (_) {}
+      updateTray();
+    } catch (_) {
+      // Leave the last list (or none) in place.
+    } finally {
+      trayFetching = false;
+    }
+  }
+
+  // The first post's own wrapper: the row goes just above it.
+  function trayAnchor() {
+    const post = document.querySelector('main article');
+    if (!post) return null;
+    let el = post;
+    while (el.parentElement && el.parentElement.tagName !== 'MAIN' &&
+           el.parentElement.querySelectorAll('article').length === 1) el = el.parentElement;
+    return el;
+  }
+
+  function renderTray(tray) {
+    const items = (trayData && trayData.items) || [];
+    const html = items.map((i) => {
+      const ring = i.unseen ? (i.cf ? ' cf' : ' new') : '';
+      return `<button type="button" class="us-item" data-user="${esc(i.username)}"><span class="us-ring${ring}">` +
+        `<img src="${esc(i.pic)}" alt="" draggable="false"></span><span class="us-name">${esc(i.me ? 'Your story' : i.username)}</span></button>`;
+    }).join('');
+    if (tray.dataset.sig === html) return;   // unchanged: keep the row's scroll position
+    tray.dataset.sig = html;
+    let row = tray.querySelector('.us-row');
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'us-row';
+      tray.appendChild(row);
+    }
+    row.innerHTML = html;
+  }
+
+  function updateTray() {
+    const on = cfg.followingFeed === true && location.pathname === '/' && onFollowingFeed();
+    let tray = document.getElementById('unreel-stories');
+    if (!on) {
+      if (tray) tray.remove();
+      return;
+    }
+    if (Date.now() - trayFetchedAt > TRAY_REFRESH_MS) fetchTray();
+    if (!trayData || !Array.isArray(trayData.items) || !trayData.items.length) {
+      if (tray) tray.remove();
+      return;
+    }
+    if (!tray) {
+      tray = document.createElement('div');
+      tray.id = 'unreel-stories';
+      tray.addEventListener('click', onTrayTap);
+    }
+    renderTray(tray);
+    const anchor = trayAnchor();
+    if (anchor) {
+      if (tray.nextElementSibling !== anchor || !tray.isConnected) anchor.parentElement.insertBefore(tray, anchor);
+    } else {
+      const main = document.querySelector('main');
+      if (main && tray.parentElement !== main) main.prepend(tray);
+    }
+  }
+
+  function onTrayTap(e) {
+    const item = e.target.closest && e.target.closest('.us-item');
+    if (!item) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const username = item.dataset.user;
+    if (!username) return;
+    haptic('light');
+    // Seen from here on (Instagram's next list confirms it).
+    const entry = trayData && trayData.items.find((i) => i.username === username);
+    if (entry && entry.unseen) {
+      entry.unseen = false;
+      try { localStorage.setItem(TRAY_KEY, JSON.stringify(trayData)); } catch (_) {}
+      const tray = document.getElementById('unreel-stories');
+      if (tray) renderTray(tray);
+    }
+    trayFetchedAt = 0;   // fetch fresh rings when you come back
+    const href = `/stories/${encodeURIComponent(username)}/`;
+    navigateTo(href);
+    // If Instagram's router didn't open the viewer (the row is still on screen),
+    // load it the plain way.
+    setTimeout(() => {
+      const tray = document.getElementById('unreel-stories');
+      if (!location.pathname.startsWith('/stories/') || !tray || !tray.isConnected) return;
+      const r = tray.getBoundingClientRect();
+      if (r.height <= 0 || r.bottom < 0 || r.top > window.innerHeight) return;
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      if (hit && tray.contains(hit)) location.assign(href);
+    }, 1500);
+  }
+
   // ---- Logo for the app's native header -------------------------------------------
   // The app draws the feed's header itself. It can't use Instagram's logo as it is
   // (a vector drawing in the page), so the page draws it into a picture once and
@@ -3262,6 +3399,17 @@
     '.unreel-home:not(.unreel-feed-end) [data-unreel-soft] { max-height: var(--unreel-soft-h) !important; overflow: hidden !important; overflow: clip !important; }',
     '#unreel-caught-up { position: absolute; left: 0; right: 0; bottom: 0; height: 230px; box-sizing: border-box; padding-top: 40px; text-align: center; color: #f5f5f5; opacity: 0; transition: opacity .3s ease; pointer-events: none; }',
     '#unreel-caught-up.show { opacity: 1; }',
+    // Stories row on the Following feed, like the app's.
+    '#unreel-stories { padding: 6px 0 10px; border-bottom: 0.5px solid rgba(127,127,127,0.22); color: inherit; }',
+    '#unreel-stories .us-row { display: flex; gap: 12px; overflow-x: auto; overflow-y: hidden; padding: 0 10px; scrollbar-width: none; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; }',
+    '#unreel-stories .us-row::-webkit-scrollbar { display: none; }',
+    '#unreel-stories .us-item { flex: 0 0 auto; width: 74px; display: flex; flex-direction: column; align-items: center; gap: 5px; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: 12px -apple-system, system-ui, sans-serif; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; }',
+    '#unreel-stories .us-item:active .us-ring { transform: scale(0.96); }',
+    '#unreel-stories .us-ring { display: block; width: 70px; height: 70px; border-radius: 50%; padding: 1px; box-sizing: border-box; background: rgba(127,127,127,0.4); transition: transform .12s ease; }',
+    '#unreel-stories .us-ring.new { padding: 2.5px; background: linear-gradient(45deg, #feda75 0%, #fa7e1e 25%, #d62976 50%, #962fbf 75%, #4f5bd5 100%); }',
+    '#unreel-stories .us-ring.cf { padding: 2.5px; background: #1cd14f; }',
+    '#unreel-stories .us-ring img { display: block; width: 100%; height: 100%; box-sizing: border-box; border-radius: 50%; object-fit: cover; border: 3px solid var(--unreel-page-bg, #fff); background: rgba(127,127,127,0.2); -webkit-user-select: none; user-select: none; }',
+    '#unreel-stories .us-name { max-width: 74px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; letter-spacing: -0.1px; }',
     '@media (prefers-color-scheme: light) { #unreel-caught-up { color: #000; } }',
     '#unreel-caught-up .unreel-check { width: 64px; height: 64px; margin: 0 auto 14px; border-radius: 50%; border: 2px solid currentColor; display: flex; align-items: center; justify-content: center; font-size: 30px; opacity: 0.9; }',
     '#unreel-caught-up .unreel-title { font-size: 20px; font-weight: 600; }',
@@ -3367,6 +3515,7 @@
     updateTabBar(true);
     updateViewerSearch();
     updateStories();
+    try { updateTray(); } catch (_) {}
     sharpenPreviews();
     tidySeenLabel();
     updateOnlineDots();

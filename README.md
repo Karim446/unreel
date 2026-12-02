@@ -71,7 +71,7 @@ The day's numbers are kept both in the page and in the app, so Reset Cache or a 
 
 - The Reels tab is hidden, and visiting /reels/ redirects to your DMs.
 - Reels (any video post) and ads are removed from the home feed; the feed ends with an "all caught up" card instead of scrolling through blank space.
-- Home shows only the Following feed (accounts you follow, newest first), even after a refresh. The normal, suggested feed is never shown, not even for a moment while switching. Turn this off in Filters if you want the normal feed back.
+- Home shows only the Following feed (accounts you follow, newest first), even after a refresh. The normal, suggested feed is never shown, not even for a moment while switching. Turn this off in Filters if you want the normal feed back. A stories row sits at the top, like the app's: stories from accounts you follow, unseen ones ringed (green for Close Friends), yours first; tapping one opens Instagram's story viewer.
 - Reels your friends send in DMs still play, one at a time. Swiping to another Reel sends you back to the chat.
 - The Explore grid is hidden while search keeps working.
 - Hide your online status and typing indicator. Peek: long-press a chat in the inbox to read it without sending "Seen".

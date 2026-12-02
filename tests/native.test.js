@@ -47,14 +47,21 @@ function test(name, fn) { results.push({ name, fn }); }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function open(opts = {}) {
-  const { url = 'https://www.instagram.com/', config = {}, nativeLogo = false } = opts;
+  const { url = 'https://www.instagram.com/', config = {}, nativeLogo = false, tray = null } = opts;
   const context = await browser.newContext({ ...devices['iPhone 13'] });
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
-  await page.route('**/*', (route) => route.request().resourceType() === 'document'
-    ? route.fulfill({ contentType: 'text/html', body: PAGE })
-    : route.fulfill({ status: 204, body: '' }));
+  await context.addCookies([{ name: 'ds_user_id', value: '42', domain: '.instagram.com', path: '/' }]);
+  await page.route('**/*', (route) => {
+    const req = route.request();
+    if (req.resourceType() === 'document') return route.fulfill({ contentType: 'text/html', body: PAGE });
+    if (req.url().includes('/api/v1/feed/reels_tray/')) {
+      if (typeof tray === 'function') return tray(route);
+      if (tray) return route.fulfill({ contentType: 'application/json', body: JSON.stringify(tray) });
+    }
+    return route.fulfill({ status: 204, body: '' });
+  });
   const cfg = { blockReelsTab: true, blockFeedReels: true, allowDMReels: true, hideExploreGrid: true, hideAds: true, hideOnline: true, hideTyping: true, followingFeed: false, nativeChrome: true, ...config };
   await page.addInitScript(`
     window.__msgs = [];
@@ -359,6 +366,91 @@ test('the limits screen tells the app straight away', async () => {
   await page.evaluate(() => document.querySelector('#unreel-limits button[data-act="start"]').click());
   assert.deepEqual(await gate(), [true, false]);
   await context.close();
+});
+
+const TRAY = { tray: [
+  { user: { pk: 7, username: 'alex', profile_pic_url: 'https://scontent.cdninstagram.com/a.jpg' }, latest_reel_media: 200, seen: 100 },
+  { user: { pk: 8, username: 'sam', profile_pic_url: 'https://scontent.cdninstagram.com/s.jpg' }, latest_reel_media: 300, seen: 0, has_besties_media: true },
+  { user: { pk: 42, username: 'me', profile_pic_url: 'https://scontent.cdninstagram.com/m.jpg' }, latest_reel_media: 50, seen: 50 },
+  { user: { pk: 9, username: 'old<b>', profile_pic_url: 'https://scontent.cdninstagram.com/o.jpg' }, latest_reel_media: 10, seen: 10 },
+] };
+const FOLLOWING = 'https://www.instagram.com/?variant=following';
+const trayState = (t) => t.page.evaluate(() => {
+  const tray = document.getElementById('unreel-stories');
+  if (!tray) return null;
+  return {
+    beforePost: tray.nextElementSibling && tray.nextElementSibling.tagName,
+    inMain: tray.parentElement && tray.parentElement.tagName,
+    items: [...tray.querySelectorAll('.us-item')].map((b) => [b.dataset.user, b.querySelector('.us-name').textContent, b.querySelector('.us-ring').className]),
+  };
+});
+
+test('stories row: shown at the top of the Following feed, yours first, rings for unseen', async () => {
+  const t = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: TRAY });
+  await t.settle();
+  let st = null;
+  for (let i = 0; i < 30 && !st; i++) { await sleep(100); st = await trayState(t); }
+  assert.ok(st, 'row shown');
+  assert.equal(st.inMain, 'MAIN');
+  assert.equal(st.beforePost, 'ARTICLE', 'just above the first post');
+  assert.deepEqual(st.items, [
+    ['me', 'Your story', 'us-ring'],
+    ['alex', 'alex', 'us-ring new'],
+    ['sam', 'sam', 'us-ring cf'],
+    ['old<b>', 'old<b>', 'us-ring'],
+  ]);
+  assert.equal(await t.page.evaluate(() => document.querySelectorAll('#unreel-stories b').length), 0, 'names are text, not markup');
+  const ring = await t.page.evaluate(() => getComputedStyle(document.querySelector('#unreel-stories .us-ring.new')).backgroundImage);
+  assert.match(ring, /linear-gradient/);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
+
+test('stories row: tapping opens that story and marks it seen', async () => {
+  const t = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: TRAY });
+  await t.settle();
+  for (let i = 0; i < 30 && !(await trayState(t)); i++) await sleep(100);
+  await t.page.evaluate(() => document.querySelector('#unreel-stories [data-user="alex"] img').click());
+  await sleep(200);
+  assert.equal(await t.page.evaluate(() => location.pathname), '/stories/alex/');
+  const saved = await t.page.evaluate(() => JSON.parse(localStorage.getItem('unreel-tray-v1')));
+  assert.equal(saved.items.find((i) => i.username === 'alex').unseen, false);
+  await t.close();
+});
+
+test('stories row: kept, so it shows instantly next time even before the list loads', async () => {
+  const t = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: TRAY });
+  await t.settle();
+  for (let i = 0; i < 30 && !(await trayState(t)); i++) await sleep(100);
+  await t.close();
+  // Same browser storage, list request now hangs: the kept row still shows.
+  const t2 = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: () => {} });
+  await t2.page.evaluate((d) => localStorage.setItem('unreel-tray-v1', d), JSON.stringify({ at: 1, items: [{ username: 'alex', pic: 'https://x/a.jpg', unseen: true, cf: false, me: false }] }));
+  await t2.page.reload();
+  await sleep(1200);
+  const st = await trayState(t2);
+  assert.ok(st && st.items.length === 1);
+  await t2.close();
+});
+
+test('stories row: not on other pages, not with the normal feed, and a failed list shows nothing', async () => {
+  let t = await open({ config: { followingFeed: false }, tray: TRAY });
+  await t.settle();
+  assert.equal(await trayState(t), null, 'normal feed has its own row');
+  await t.close();
+  t = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: (route) => route.fulfill({ status: 500, body: 'no' }) });
+  await t.settle();
+  await sleep(500);
+  assert.equal(await trayState(t), null);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+  t = await open({ config: { followingFeed: true }, url: FOLLOWING, tray: TRAY });
+  await t.settle();
+  for (let i = 0; i < 30 && !(await trayState(t)); i++) await sleep(100);
+  await t.page.evaluate(() => window.__unreel.tab('/explore/'));
+  await sleep(800);
+  assert.equal(await trayState(t), null, 'removed when you leave the feed');
+  await t.close();
 });
 
 (async () => {
